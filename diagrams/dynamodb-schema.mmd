@@ -1,0 +1,37 @@
+erDiagram
+    USER_PROFILE ||--o{ BASKET : "owns"
+    USER_PROFILE ||--o{ ORDER : "places"
+    PRODUCT ||--o{ ORDER : "appears in"
+    USER_PROFILE {
+        string PK
+        string SK
+        string email
+        string displayName
+        int version
+    }
+    PRODUCT {
+        string PK
+        string SK
+        string sku
+        string category
+        number price
+        int inventory
+        int version
+    }
+    BASKET {
+        string PK
+        string SK
+        json items
+        int version
+        number expiresAt
+    }
+    ORDER {
+        string PK
+        string SK
+        string orderId
+        string userId
+        string status
+        number totalAmount
+        int version
+    }
+

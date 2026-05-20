@@ -1,0 +1,11 @@
+stateDiagram-v2
+    [*] --> ValidateOrder
+    ValidateOrder --> ReserveInventory
+    ReserveInventory --> ProcessPayment
+    ProcessPayment --> ConfirmOrder: payment ok
+    ProcessPayment --> ReleaseInventory: payment failed
+    ConfirmOrder --> NotifyCustomer
+    NotifyCustomer --> [*]
+    ReleaseInventory --> Cancelled
+    Cancelled --> [*]
+

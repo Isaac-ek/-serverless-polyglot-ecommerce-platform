@@ -1,0 +1,12 @@
+.aws-sam/
+.venv/
+.venv311/
+.pytest_cache/
+__pycache__/
+*.pyc
+node_modules/
+coverage/
+dist/
+bin/
+vendor/
+.DS_Store

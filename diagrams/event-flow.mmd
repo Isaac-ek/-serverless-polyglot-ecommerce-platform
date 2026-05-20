@@ -1,0 +1,26 @@
+sequenceDiagram
+    participant Client
+    participant API as API Gateway
+    participant OrderAPI as Order API Lambda
+    participant DDB as DynamoDB
+    participant EB as EventBridge
+    participant SQS as SQS Queue
+    participant Consumer as Order Consumer
+    participant SFN as Step Functions
+    participant Notify as Notification Lambda
+    participant SES as SES
+
+    Client->>API: POST /orders
+    API->>OrderAPI: Authenticated request
+    OrderAPI->>DDB: Put pending order + idempotency record
+    OrderAPI->>EB: Publish OrderCreated
+    EB->>SQS: Route event
+    SQS->>Consumer: Deliver message batch
+    Consumer->>DDB: Put processed-event record
+    Consumer->>SFN: Start execution
+    SFN->>DDB: Validate and reserve inventory
+    SFN->>SFN: Process payment
+    SFN->>DDB: Confirm order
+    SFN->>Notify: Send notification task
+    Notify->>SES: Send order email
+

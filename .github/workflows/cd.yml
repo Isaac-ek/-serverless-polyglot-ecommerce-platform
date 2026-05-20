@@ -1,0 +1,76 @@
+name: cd
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Deployment environment
+        required: true
+        default: dev
+  push:
+    branches:
+      - main
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: us-east-1
+      STACK_NAME: ecommerce-platform-${{ github.event.inputs.environment || 'dev' }}
+      ENVIRONMENT_NAME: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - uses: aws-actions/setup-sam@v2
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install basket dependencies
+        run: npm install
+        working-directory: services/basket-service
+
+      - name: SAM build
+        run: sam build --template-file template.yaml
+
+      - name: SAM deploy
+        run: |
+          sam deploy \
+            --stack-name "${STACK_NAME}" \
+            --template-file .aws-sam/build/template.yaml \
+            --resolve-s3 \
+            --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+            --region "${AWS_REGION}" \
+            --parameter-overrides \
+              ProjectName=ecommerce-platform \
+              EnvironmentName="${ENVIRONMENT_NAME}" \
+              VerifiedEmailSender=${{ secrets.VERIFIED_EMAIL_SENDER }} \
+            --no-fail-on-empty-changeset
+
+      - name: Health check
+        run: |
+          API_URL=$(aws cloudformation describe-stacks \
+            --stack-name "${STACK_NAME}" \
+            --region "${AWS_REGION}" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" \
+            --output text)
+          curl -fsS "${API_URL}/products" >/dev/null
+

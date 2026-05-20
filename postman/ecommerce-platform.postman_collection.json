@@ -1,0 +1,95 @@
+{
+  "info": {
+    "name": "Ecommerce Platform",
+    "_postman_id": "94e4ca78-83ea-4d10-90c5-0dc91b9d1d9e",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "https://example.execute-api.us-east-1.amazonaws.com/dev" },
+    { "key": "jwt", "value": "" },
+    { "key": "idempotencyKey", "value": "demo-order-001" }
+  ],
+  "item": [
+    {
+      "name": "Register User",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{baseUrl}}/users/register",
+        "body": {
+          "mode": "raw",
+          "raw": "{\"email\":\"customer@example.com\",\"password\":\"ChangeMe!2026\",\"given_name\":\"Ada\",\"family_name\":\"Lovelace\"}"
+        }
+      }
+    },
+    {
+      "name": "Login URL",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/users/login-url"
+      }
+    },
+    {
+      "name": "Create Product",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{jwt}}" }
+        ],
+        "url": "{{baseUrl}}/products",
+        "body": {
+          "mode": "raw",
+          "raw": "{\"sku\":\"SKU-1001\",\"name\":\"Serverless Mug\",\"description\":\"Ceramic mug for cloud engineers\",\"category\":\"merch\",\"price\":12.99,\"currency\":\"USD\",\"inventory\":50}"
+        }
+      }
+    },
+    {
+      "name": "List Products",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/products?category=merch&limit=20"
+      }
+    },
+    {
+      "name": "Get Basket",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{jwt}}" }],
+        "url": "{{baseUrl}}/basket"
+      }
+    },
+    {
+      "name": "Add Basket Item",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{jwt}}" }
+        ],
+        "url": "{{baseUrl}}/basket/items",
+        "body": {
+          "mode": "raw",
+          "raw": "{\"sku\":\"SKU-1001\",\"quantity\":2,\"unitPrice\":12.99,\"productName\":\"Serverless Mug\"}"
+        }
+      }
+    },
+    {
+      "name": "Create Order",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{jwt}}" },
+          { "key": "X-Idempotency-Key", "value": "{{idempotencyKey}}" }
+        ],
+        "url": "{{baseUrl}}/orders",
+        "body": {
+          "mode": "raw",
+          "raw": "{\"paymentMethodToken\":\"tok_approved\",\"shippingAddress\":{\"line1\":\"1 Cloud Way\",\"city\":\"Lagos\",\"country\":\"NG\"},\"items\":[{\"sku\":\"SKU-1001\",\"quantity\":2,\"unitPrice\":12.99,\"productName\":\"Serverless Mug\"}]}"
+        }
+      }
+    }
+  ]
+}
+

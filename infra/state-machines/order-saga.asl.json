@@ -1,0 +1,48 @@
+{
+  "Comment": "Low-transition order orchestration state machine",
+  "StartAt": "ValidateOrder",
+  "States": {
+    "ValidateOrder": {
+      "Type": "Task",
+      "ResultPath": "$.validation",
+      "Next": "ReserveInventory"
+    },
+    "ReserveInventory": {
+      "Type": "Task",
+      "ResultPath": "$.reservation",
+      "Next": "ProcessPayment"
+    },
+    "ProcessPayment": {
+      "Type": "Task",
+      "ResultPath": "$.payment",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.failure",
+          "Next": "ReleaseInventory"
+        }
+      ],
+      "Next": "ConfirmOrder"
+    },
+    "ConfirmOrder": {
+      "Type": "Task",
+      "ResultPath": "$.confirmation",
+      "Next": "NotifyCustomer"
+    },
+    "NotifyCustomer": {
+      "Type": "Task",
+      "End": true
+    },
+    "ReleaseInventory": {
+      "Type": "Task",
+      "ResultPath": "$.rollback",
+      "Next": "OrderFailed"
+    },
+    "OrderFailed": {
+      "Type": "Fail",
+      "Cause": "PaymentFailed",
+      "Error": "OrderCompensated"
+    }
+  }
+}
+

@@ -1,0 +1,29 @@
+flowchart LR
+    Client["Web or Mobile Client"] --> Cognito["Amazon Cognito"]
+    Client --> APIGW["API Gateway REST API"]
+    Cognito --> APIGW
+    APIGW --> UserSvc["User Service (Python Lambda)"]
+    APIGW --> ProductSvc["Product Service (Go Lambda)"]
+    APIGW --> BasketSvc["Basket Service (Node.js Lambda)"]
+    APIGW --> OrderApi["Order API (Python Lambda)"]
+    UserSvc --> DDB["DynamoDB Single Table"]
+    ProductSvc --> DDB
+    BasketSvc --> DDB
+    OrderApi --> DDB
+    OrderApi --> EB["EventBridge Custom Bus"]
+    EB --> Rule["EventBridge Rule"]
+    Rule --> SQS["SQS Order Queue"]
+    SQS --> OrderConsumer["Order Consumer Lambda"]
+    OrderConsumer --> SFN["Step Functions Saga"]
+    SFN --> DDB
+    SFN --> Notify["Notification Lambda"]
+    Notify --> SES["Amazon SES"]
+    SES --> SNS["SNS Feedback Topic"]
+    SNS --> Suppression["SES Feedback Lambda"]
+    Suppression --> DDB
+    UserSvc --> CW["CloudWatch Logs and Dashboard"]
+    ProductSvc --> CW
+    BasketSvc --> CW
+    OrderApi --> CW
+    SFN --> CW
+

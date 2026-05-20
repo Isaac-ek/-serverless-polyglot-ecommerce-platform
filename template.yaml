@@ -1,0 +1,1163 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Free-tier-aware enterprise serverless polyglot e-commerce platform with
+  event-driven microservices, CQRS, saga orchestration, and DevSecOps controls.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ecommerce-platform
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedPattern: '^[a-z0-9-]+$'
+  CognitoDomainPrefix:
+    Type: String
+    Default: ecommerce-platform-dev-auth
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+  CognitoCallbackUrl:
+    Type: String
+    Default: https://localhost/callback
+  CognitoLogoutUrl:
+    Type: String
+    Default: https://localhost/logout
+  VerifiedEmailSender:
+    Type: String
+    Default: noreply@example.com
+    Description: Verified SES identity used for transactional email.
+  AlarmEmail:
+    Type: String
+    Default: ''
+  GithubRepository:
+    Type: String
+    Default: ''
+    Description: owner/repository for optional GitHub OIDC deployment role.
+  GoogleClientIdParameterPath:
+    Type: String
+    Default: ''
+  GoogleClientSecretParameterPath:
+    Type: String
+    Default: ''
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  HasGithubRepository: !Not [!Equals [!Ref GithubRepository, '']]
+  HasGoogleSocialLogin:
+    !And
+      - !Not [!Equals [!Ref GoogleClientIdParameterPath, '']]
+      - !Not [!Equals [!Ref GoogleClientSecretParameterPath, '']]
+
+Globals:
+  Function:
+    Timeout: 10
+    MemorySize: 256
+    Runtime: python3.12
+    Architectures:
+      - arm64
+    Tracing: PassThrough
+    Environment:
+      Variables:
+        POWERTOOLS_SERVICE_NAME: !Ref ProjectName
+        LOG_LEVEL: INFO
+        APP_ENV: !Ref EnvironmentName
+        TABLE_NAME: !Ref CommerceTable
+        EVENT_BUS_NAME: !Ref CommerceEventBus
+        SES_SENDER: !Ref VerifiedEmailSender
+        USER_POOL_ID: !Ref UserPool
+        USER_POOL_CLIENT_ID: !Ref UserPoolClient
+        USER_POOL_DOMAIN: !Sub https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com
+        COGNITO_CALLBACK_URL: !Ref CognitoCallbackUrl
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+    Tags:
+      Application: !Ref ProjectName
+      Environment: !Ref EnvironmentName
+      CostCenter: free-tier-demo
+      DataClassification: internal
+
+Resources:
+  CommerceApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub ${ProjectName}-${EnvironmentName}-api
+      StageName: !Ref EnvironmentName
+      EndpointConfiguration: REGIONAL
+      Cors:
+        AllowHeaders: "'Authorization,Content-Type,X-Correlation-Id,X-Idempotency-Key'"
+        AllowMethods: "'GET,POST,PUT,PATCH,DELETE,OPTIONS'"
+        AllowOrigin: !Sub "'${AllowedOrigin}'"
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+      MethodSettings:
+        - HttpMethod: '*'
+          ResourcePath: '/*'
+          ThrottlingBurstLimit: 25
+          ThrottlingRateLimit: 10
+          MetricsEnabled: true
+          LoggingLevel: INFO
+          DataTraceEnabled: false
+      Models:
+        RegisterRequest:
+          type: object
+          required:
+            - email
+            - password
+          properties:
+            email:
+              type: string
+              format: email
+            password:
+              type: string
+              minLength: 12
+            given_name:
+              type: string
+            family_name:
+              type: string
+        ProductCreateRequest:
+          type: object
+          required:
+            - sku
+            - name
+            - category
+            - price
+            - currency
+            - inventory
+          properties:
+            sku:
+              type: string
+            name:
+              type: string
+            description:
+              type: string
+            category:
+              type: string
+            price:
+              type: number
+            currency:
+              type: string
+            inventory:
+              type: integer
+              minimum: 0
+        BasketItemRequest:
+          type: object
+          required:
+            - sku
+            - quantity
+          properties:
+            sku:
+              type: string
+            quantity:
+              type: integer
+              minimum: 1
+            unitPrice:
+              type: number
+              minimum: 0
+            productName:
+              type: string
+        OrderCreateRequest:
+          type: object
+          required:
+            - items
+            - paymentMethodToken
+          properties:
+            paymentMethodToken:
+              type: string
+            shippingAddress:
+              type: object
+            items:
+              type: array
+              minItems: 1
+              items:
+                type: object
+                required:
+                  - sku
+                  - quantity
+                  - unitPrice
+                properties:
+                  sku:
+                    type: string
+                  quantity:
+                    type: integer
+                    minimum: 1
+                  unitPrice:
+                    type: number
+                    minimum: 0
+                  productName:
+                    type: string
+      Tags:
+        Service: apigateway
+
+  CommerceApiUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    Properties:
+      UsagePlanName: !Sub ${ProjectName}-${EnvironmentName}-usage-plan
+      ApiStages:
+        - ApiId: !Ref CommerceApi
+          Stage: !Ref EnvironmentName
+      Throttle:
+        BurstLimit: 25
+        RateLimit: 10
+      Quota:
+        Limit: 5000
+        Period: MONTH
+
+  CommerceApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: !Sub ${ProjectName}-${EnvironmentName}-partner-key
+      Enabled: true
+      StageKeys:
+        - RestApiId: !Ref CommerceApi
+          StageName: !Ref EnvironmentName
+
+  CommerceUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref CommerceApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref CommerceApiUsagePlan
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${ProjectName}-${EnvironmentName}-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      MfaConfiguration: OPTIONAL
+      UserPoolTags:
+        Environment: !Ref EnvironmentName
+        Application: !Ref ProjectName
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+          TemporaryPasswordValidityDays: 3
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_LINK
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      LambdaConfig:
+        PostConfirmation: !GetAtt UserPostConfirmationFunction.Arn
+
+  UserPoolGoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: HasGoogleSocialLogin
+    Properties:
+      ProviderName: Google
+      ProviderType: Google
+      UserPoolId: !Ref UserPool
+      AttributeMapping:
+        email: email
+        given_name: given_name
+        family_name: family_name
+        username: sub
+      ProviderDetails:
+        client_id: !Sub '{{resolve:ssm:${GoogleClientIdParameterPath}}}'
+        client_secret: !Sub '{{resolve:ssm-secure:${GoogleClientSecretParameterPath}}}'
+        authorize_scopes: openid email profile
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub ${ProjectName}-${EnvironmentName}-web
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - email
+        - openid
+        - profile
+        - aws.cognito.signin.user.admin
+      CallbackURLs:
+        - !Ref CognitoCallbackUrl
+      LogoutURLs:
+        - !Ref CognitoLogoutUrl
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+      SupportedIdentityProviders: !If
+        - HasGoogleSocialLogin
+        - [COGNITO, Google]
+        - [COGNITO]
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  CustomerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: customer
+      Description: Default customer authorization group
+      UserPoolId: !Ref UserPool
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admin
+      Description: Elevated administration group
+      UserPoolId: !Ref UserPool
+
+  UserPostConfirmationPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref UserPostConfirmationFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  CommerceTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${ProjectName}-${EnvironmentName}-commerce
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+        - AttributeName: GSI2PK
+          AttributeType: S
+        - AttributeName: GSI2SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: GSI2
+          KeySchema:
+            - AttributeName: GSI2PK
+              KeyType: HASH
+            - AttributeName: GSI2SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+
+  CommerceEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub ${ProjectName}-${EnvironmentName}-bus
+
+  OrderEventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${EnvironmentName}-order-events-dlq
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+
+  OrderEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${EnvironmentName}-order-events
+      VisibilityTimeout: 60
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrderEventsDLQ.Arn
+        maxReceiveCount: 3
+      KmsMasterKeyId: alias/aws/sqs
+
+  OrderCreatedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ProjectName}-${EnvironmentName}-order-created
+      EventBusName: !Ref CommerceEventBus
+      EventPattern:
+        source:
+          - commerce.orders
+        detail-type:
+          - OrderCreated
+      Targets:
+        - Arn: !GetAtt OrderEventsQueue.Arn
+          Id: OrderEventsQueueTarget
+
+  OrderQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref OrderEventsQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeToSendMessages
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt OrderEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt OrderCreatedRule.Arn
+
+  SesFeedbackTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${ProjectName}-${EnvironmentName}-ses-feedback
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      TopicName: !Sub ${ProjectName}-${EnvironmentName}-alarms
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  CorrelationIdParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /${ProjectName}/${EnvironmentName}/event-bus-name
+      Type: String
+      Value: !Ref CommerceEventBus
+
+  UserPoolIdParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /${ProjectName}/${EnvironmentName}/cognito/user-pool-id
+      Type: String
+      Value: !Ref UserPool
+
+  UserPoolClientIdParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /${ProjectName}/${EnvironmentName}/cognito/user-pool-client-id
+      Type: String
+      Value: !Ref UserPoolClient
+
+  SenderEmailParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /${ProjectName}/${EnvironmentName}/ses/sender
+      Type: String
+      Value: !Ref VerifiedEmailSender
+
+  UserApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-user-api
+      CodeUri: services/user-service
+      Handler: app.main.handler
+      Timeout: 15
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cognito-idp:SignUp
+                - cognito-idp:AdminAddUserToGroup
+              Resource: !GetAtt UserPool.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:PutItem
+              Resource: !GetAtt CommerceTable.Arn
+      Events:
+        RegisterUser:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /users/register
+            Method: POST
+            Auth:
+              Authorizer: NONE
+            RequestModel:
+              Model: RegisterRequest
+              Required: true
+              ValidateBody: true
+        LoginUrl:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /users/login-url
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        UserProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /users/profile
+            Method: GET
+        UpdateProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /users/profile
+            Method: PUT
+
+  UserPostConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-post-confirmation
+      CodeUri: services/user-service
+      Handler: app.post_confirmation.handler
+      Timeout: 10
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt CommerceTable.Arn
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !GetAtt CommerceEventBus.Arn
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminAddUserToGroup
+              Resource: !GetAtt UserPool.Arn
+
+  ProductApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-product-api
+      CodeUri: services/product-service
+      Handler: bootstrap
+      Runtime: go1.x
+      Architectures:
+        - arm64
+      MemorySize: 128
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref CommerceTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt CommerceTable.Arn
+                - !Sub ${CommerceTable.Arn}/index/GSI1
+                - !Sub ${CommerceTable.Arn}/index/GSI2
+      Events:
+        CreateProduct:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /products
+            Method: POST
+            RequestModel:
+              Model: ProductCreateRequest
+              Required: true
+              ValidateBody: true
+        ListProducts:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /products
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        SearchProducts:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /products/search
+            Method: GET
+            Auth:
+              Authorizer: NONE
+    Metadata:
+      BuildMethod: go1.x
+
+  BasketApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-basket-api
+      CodeUri: services/basket-service
+      Handler: src/index.handler
+      Runtime: nodejs20.x
+      Architectures:
+        - arm64
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          BASKET_TTL_HOURS: '72'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt CommerceTable.Arn
+      Events:
+        GetBasket:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /basket
+            Method: GET
+        AddBasketItem:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /basket/items
+            Method: POST
+            RequestModel:
+              Model: BasketItemRequest
+              Required: true
+              ValidateBody: true
+        UpdateBasketItem:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /basket/items/{sku}
+            Method: PUT
+            RequestModel:
+              Model: BasketItemRequest
+              Required: true
+              ValidateBody: true
+        DeleteBasketItem:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /basket/items/{sku}
+            Method: DELETE
+    Metadata:
+      BuildMethod: nodejs20.x
+
+  OrderIngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-order-api
+      CodeUri: services/order-service
+      Handler: src.order_api.handler
+      Timeout: 10
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+              Resource: !GetAtt CommerceTable.Arn
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !GetAtt CommerceEventBus.Arn
+      Events:
+        CreateOrder:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CommerceApi
+            Path: /orders
+            Method: POST
+            RequestModel:
+              Model: OrderCreateRequest
+              Required: true
+              ValidateBody: true
+
+  OrderEventConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-order-consumer
+      CodeUri: services/order-service
+      Handler: src.order_consumer.handler
+      Timeout: 20
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref OrderSagaStateMachine
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt CommerceTable.Arn
+            - Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource: !Ref OrderSagaStateMachine
+      Events:
+        OrderEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderEventsQueue.Arn
+            BatchSize: 5
+            MaximumBatchingWindowInSeconds: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  SagaValidateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-validate-order
+      CodeUri: services/order-service
+      Handler: src.saga_tasks.validate_order_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt CommerceTable.Arn
+
+  SagaReserveInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-reserve-inventory
+      CodeUri: services/order-service
+      Handler: src.saga_tasks.reserve_inventory_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:TransactWriteItems
+                - dynamodb:PutItem
+              Resource: !GetAtt CommerceTable.Arn
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !GetAtt CommerceEventBus.Arn
+
+  SagaProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-process-payment
+      CodeUri: services/order-service
+      Handler: src.saga_tasks.process_payment_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !GetAtt CommerceEventBus.Arn
+
+  SagaConfirmOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-confirm-order
+      CodeUri: services/order-service
+      Handler: src.saga_tasks.confirm_order_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+                - dynamodb:PutItem
+              Resource: !GetAtt CommerceTable.Arn
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !GetAtt CommerceEventBus.Arn
+
+  SagaReleaseInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-release-inventory
+      CodeUri: services/order-service
+      Handler: src.saga_tasks.release_inventory_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:TransactWriteItems
+                - dynamodb:UpdateItem
+              Resource: !GetAtt CommerceTable.Arn
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !GetAtt CommerceEventBus.Arn
+
+  NotificationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-notify
+      CodeUri: services/order-service
+      Handler: src.notification.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt CommerceTable.Arn
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: '*'
+
+  SesFeedbackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${EnvironmentName}-ses-feedback
+      CodeUri: services/order-service
+      Handler: src.ses_feedback.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt CommerceTable.Arn
+      Events:
+        SesFeedback:
+          Type: SNS
+          Properties:
+            Topic: !Ref SesFeedbackTopic
+
+  OrderSagaStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub ${ProjectName}-${EnvironmentName}-order-saga
+      Definition:
+        Comment: Low-transition order orchestration state machine
+        StartAt: ValidateOrder
+        States:
+          ValidateOrder:
+            Type: Task
+            Resource: !GetAtt SagaValidateOrderFunction.Arn
+            ResultPath: $.validation
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ServiceException
+                  - Lambda.AWSLambdaException
+                IntervalSeconds: 2
+                MaxAttempts: 2
+                BackoffRate: 2
+            Next: ReserveInventory
+          ReserveInventory:
+            Type: Task
+            Resource: !GetAtt SagaReserveInventoryFunction.Arn
+            ResultPath: $.reservation
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ServiceException
+                IntervalSeconds: 2
+                MaxAttempts: 2
+                BackoffRate: 2
+            Next: ProcessPayment
+          ProcessPayment:
+            Type: Task
+            Resource: !GetAtt SagaProcessPaymentFunction.Arn
+            ResultPath: $.payment
+            Retry:
+              - ErrorEquals:
+                  - Lambda.ServiceException
+                IntervalSeconds: 2
+                MaxAttempts: 1
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals:
+                  - States.ALL
+                ResultPath: $.failure
+                Next: ReleaseInventory
+            Next: ConfirmOrder
+          ConfirmOrder:
+            Type: Task
+            Resource: !GetAtt SagaConfirmOrderFunction.Arn
+            ResultPath: $.confirmation
+            Next: NotifyCustomer
+          NotifyCustomer:
+            Type: Task
+            Resource: !GetAtt NotificationFunction.Arn
+            End: true
+          ReleaseInventory:
+            Type: Task
+            Resource: !GetAtt SagaReleaseInventoryFunction.Arn
+            ResultPath: $.rollback
+            Next: OrderFailed
+          OrderFailed:
+            Type: Fail
+            Cause: PaymentFailed
+            Error: OrderCompensated
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SagaValidateOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SagaReserveInventoryFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SagaProcessPaymentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SagaConfirmOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SagaReleaseInventoryFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref NotificationFunction
+
+  UserApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${UserApiFunction}
+      RetentionInDays: 7
+
+  UserPostConfirmationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${UserPostConfirmationFunction}
+      RetentionInDays: 7
+
+  ProductApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProductApiFunction}
+      RetentionInDays: 7
+
+  BasketApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${BasketApiFunction}
+      RetentionInDays: 7
+
+  OrderIngestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${OrderIngestFunction}
+      RetentionInDays: 7
+
+  OrderConsumerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${OrderEventConsumerFunction}
+      RetentionInDays: 7
+
+  ValidateOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SagaValidateOrderFunction}
+      RetentionInDays: 7
+
+  ReserveInventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SagaReserveInventoryFunction}
+      RetentionInDays: 7
+
+  ProcessPaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SagaProcessPaymentFunction}
+      RetentionInDays: 7
+
+  ConfirmOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SagaConfirmOrderFunction}
+      RetentionInDays: 7
+
+  ReleaseInventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SagaReleaseInventoryFunction}
+      RetentionInDays: 7
+
+  NotificationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${NotificationFunction}
+      RetentionInDays: 7
+
+  SesFeedbackLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SesFeedbackFunction}
+      RetentionInDays: 7
+
+  OrderConsumerErrorMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref OrderConsumerLogGroup
+      FilterPattern: '{ $.level = "ERROR" }'
+      MetricTransformations:
+        - MetricValue: '1'
+          MetricNamespace: !Sub ${ProjectName}/${EnvironmentName}
+          MetricName: OrderConsumerErrors
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub ${ProjectName}-${EnvironmentName}
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "view": "timeSeries",
+                "stacked": false,
+                "metrics": [
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${OrderIngestFunction}" ],
+                  [ ".", "Errors", "FunctionName", "${OrderEventConsumerFunction}" ],
+                  [ ".", "Errors", "FunctionName", "${UserApiFunction}" ]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}",
+                "title": "Lambda Errors"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "view": "timeSeries",
+                "stacked": false,
+                "metrics": [
+                  [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${OrderEventsQueue.QueueName}" ],
+                  [ ".", "ApproximateAgeOfOldestMessage", ".", "." ],
+                  [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${OrderEventsDLQ.QueueName}" ]
+                ],
+                "period": 300,
+                "stat": "Average",
+                "region": "${AWS::Region}",
+                "title": "Queue Health"
+              }
+            }
+          ]
+        }
+
+  DlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-${EnvironmentName}-order-dlq
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrderEventsDLQ.QueueName
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If
+        - HasAlarmEmail
+        - [!Ref AlarmTopic]
+        - []
+
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-${EnvironmentName}-order-api-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OrderIngestFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If
+        - HasAlarmEmail
+        - [!Ref AlarmTopic]
+        - []
+
+  GithubActionsDeployRole:
+    Type: AWS::IAM::Role
+    Condition: HasGithubRepository
+    Properties:
+      RoleName: !Sub ${ProjectName}-${EnvironmentName}-github-actions-deploy
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Sub repo:${GithubRepository}:*
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudFormationFullAccess
+        - arn:aws:iam::aws:policy/AmazonS3FullAccess
+      Policies:
+        - PolicyName: SamDeployAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:*
+                  - apigateway:*
+                  - iam:PassRole
+                  - iam:GetRole
+                  - iam:CreateRole
+                  - iam:AttachRolePolicy
+                  - iam:PutRolePolicy
+                  - events:*
+                  - dynamodb:*
+                  - sqs:*
+                  - sns:*
+                  - states:*
+                  - logs:*
+                  - cognito-idp:*
+                  - ses:*
+                  - ssm:*
+                  - cloudwatch:*
+                Resource: '*'
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${CommerceApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  CognitoHostedUi:
+    Value: !Sub https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/login?client_id=${UserPoolClient}&response_type=code&scope=openid+email+profile&redirect_uri=${CognitoCallbackUrl}
+  EventBusName:
+    Value: !Ref CommerceEventBus
+  TableName:
+    Value: !Ref CommerceTable
+  OrderQueueUrl:
+    Value: !Ref OrderEventsQueue
+  OrderSagaArn:
+    Value: !Ref OrderSagaStateMachine
+  GithubActionsRoleArn:
+    Condition: HasGithubRepository
+    Value: !GetAtt GithubActionsDeployRole.Arn
